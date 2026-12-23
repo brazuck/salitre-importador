@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>Importar histórico</title>
+<style>
+:root{--bg:#edf1f2;--panel:#fbfdfd;--ink:#12303b;--mute:#5d7580;--line:#d3dde0;--ok:#2b8a68;--warn:#b57a0c;--bad:#b83a32;--zwarn:#f0e0b6}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1b23;--panel:#142630;--ink:#e3eef1;--mute:#8aa5b0;--line:#25404c;--ok:#4fc298;--warn:#e6b04a;--bad:#ef7b72;--zwarn:#4a3d1a}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Avenir Next","Segoe UI",system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.25rem;margin:0 0 8px}
+p{margin:8px 0}
+.mute{color:var(--mute);font-size:.9rem}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-top:16px}
+.btn{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:9px;padding:9px 16px;font:inherit;cursor:pointer}
+.btn.main{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.msg{padding:10px 12px;border:1px solid var(--warn);background:var(--zwarn);border-radius:10px;font-size:.9rem;margin-top:12px}
+.err{color:var(--bad)}.okc{color:var(--ok)}
+pre{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:8px 0 0}
+progress{width:100%;height:14px;margin-top:12px}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85em;word-break:break-all}
+a{color:inherit}
+input[type=file]{width:100%;margin:8px 0}
+</style>
+</head>
+<body>
+<main>
+  <h1>Importar histórico para o Firebase</h1>
+  <p class="mute">Envia registros antigos (CSV) para <code>monitor/history</code>, para os gráficos terem mais histórico. Registros com a mesma data e hora são sobrescritos, então importar duas vezes não duplica nada. <a href="./">Voltar ao painel</a></p>
+
+  <div id="needCfg" class="msg" hidden>Configuração do Firebase não encontrada neste navegador. Abra primeiro o <a href="./">painel</a>, cole a configuração e salve; depois volte aqui (mesmo navegador e mesmo endereço).</div>
+
+  <div id="loginBox" class="panel" hidden>
+    <p>Entre com a mesma conta Google do painel.</p>
+    <button class="btn main" id="btnLogin">Entrar com Google</button>
+    <p class="err" id="loginErr"></p>
+  </div>
+
+  <div id="tool" hidden>
+    <div class="panel">
+      <p><b>1. Escolha os arquivos CSV</b></p>
+      <p class="mute">Aceita a aba <code>dados</code> do Google Planilhas baixada como CSV (Arquivo, Fazer download, CSV) e o CSV do ESP32 (<code>http://IP-DO-ESP32/download.csv</code>). Pode escolher vários de uma vez.</p>
+      <input type="file" id="files" accept=".csv,text/csv,text/plain" multiple>
+      <pre id="preview"></pre>
+    </div>
+    <div class="panel">
+      <p><b>2. Importar</b></p>
+      <button class="btn main" id="go" disabled>Importar para o Firebase</button>
+      <progress id="prog" value="0" max="1" hidden></progress>
+      <pre id="log"></pre>
+      <div class="msg" id="permMsg" hidden></div>
+    </div>
+    <p class="who mute">Conectado como <span id="user"></span>. UID: <code id="uid"></code></p>
+  </div>
+</main>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getDatabase, ref, update } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+
+const $=id=>document.getElementById(id);
+const CFG_KEY='monitor_firebase_cfg';
+const CFG_REQUIRED=['apiKey','authDomain','databaseURL','projectId'];
+function loadCfg(){
+  try{const c=JSON.parse(localStorage.getItem(CFG_KEY)||'null');return c&&CFG_REQUIRED.every(k=>c[k])?c:null}
+  catch(e){return null}
+}
+
+// ---------- leitura de CSV (aceita aspas, vírgula ou ponto e vírgula) ----------
+function parseCSV(text){
+  text=text.replace(/^\uFEFF/,'');
+  const first=text.split(/\r?\n/,1)[0]||'';
+  const delim=first.split(';').length>first.split(',').length?';':',';
+  const rows=[];let row=[],cur='',q=false;
+  for(let i=0;i<text.length;i++){
+    const ch=text[i];
+    if(q){
+      if(ch==='"'){if(text[i+1]==='"'){cur+='"';i++}else q=false}
+      else cur+=ch;
+    }else if(ch==='"')q=true;
+    else if(ch===delim){row.push(cur);cur=''}
+    else if(ch==='\n'){row.push(cur);rows.push(row);row=[];cur=''}
+    else if(ch!=='\r')cur+=ch;
+  }
+  if(cur!==''||row.length){row.push(cur);rows.push(row)}
+  return rows;
+}
+function num(x){
+  if(x==null)return null;
+  let s=String(x).trim();
+  if(s==='')return null;
+  if(s.includes(',')&&!s.includes('.'))s=s.replace(',','.');
+  const v=Number(s);
+  return(isFinite(v)&&v>-900)?v:null;
+}
+// Converte um arquivo em registros {epoch: {ti, rh, p, to, ro, pc}}, localizando as colunas pelo nome
+function recordsFrom(rows){
+  if(rows.length<2)return {recs:new Map(),erro:'arquivo vazio'};
+  const h=rows[0].map(x=>String(x).trim().toLowerCase());
+  const col=pref=>h.findIndex(x=>x.startsWith(pref));
+  const c={t:col('epoch'),ti:col('temp_interna'),rh:col('umid_interna'),p:col('pressao'),to:col('temp_externa'),ro:col('umid_externa'),pc:col('pc')};
+  if(c.t<0||c.ti<0||c.rh<0)return {recs:new Map(),erro:'não achei as colunas epoch, temp_interna e umid_interna (é o arquivo certo?)'};
+  const recs=new Map();
+  for(let i=1;i<rows.length;i++){
+    const r=rows[i];
+    const t=Math.round(Number(String(r[c.t]||'').trim()));
+    if(!(t>1.6e9&&t<2.1e9))continue;
+    const rec={};
+    const ti=num(r[c.ti]),rh=num(r[c.rh]);
+    if(ti!=null)rec.ti=+ti.toFixed(2);
+    if(rh!=null)rec.rh=+rh.toFixed(1);
+    if(c.p>=0){const p=num(r[c.p]);if(p!=null)rec.p=+p.toFixed(1)}
+    if(c.to>=0){const v=num(r[c.to]);if(v!=null)rec.to=+v.toFixed(1)}
+    if(c.ro>=0){const v=num(r[c.ro]);if(v!=null)rec.ro=+v.toFixed(0)}
+    if(c.pc>=0){const v=num(r[c.pc]);rec.pc=(v===0||v===1||v===2)?v:2}
+    if(rec.ti==null&&rec.rh==null)continue;
+    recs.set(t,rec);
+  }
+  return {recs,erro:null};
+}
+
+let all=new Map(),db=null,auth=null;
+const fmtD=t=>new Date(t*1000).toLocaleString('pt-BR',{dateStyle:'short',timeStyle:'short'});
+
+$('files').addEventListener('change',async ev=>{
+  all=new Map();$('go').disabled=true;$('log').textContent='';$('permMsg').hidden=true;
+  const lines=[];
+  for(const f of ev.target.files){
+    try{
+      const {recs,erro}=recordsFrom(parseCSV(await f.text()));
+      if(erro){lines.push(f.name+': '+erro);continue}
+      let novos=0;for(const [k,v] of recs){if(!all.has(k))novos++;all.set(k,v)}
+      lines.push(f.name+': '+recs.size+' registros válidos ('+novos+' novos no conjunto)');
+    }catch(e){lines.push(f.name+': erro ao ler ('+e.message+')')}
+  }
+  if(all.size){
+    const ks=[...all.keys()].sort((a,b)=>a-b);
+    lines.push('');lines.push('Total a importar: '+all.size+' registros, de '+fmtD(ks[0])+' até '+fmtD(ks[ks.length-1]));
+    $('go').disabled=false;
+  }
+  $('preview').textContent=lines.join('\n');
+});
+
+$('go').addEventListener('click',async()=>{
+  const keys=[...all.keys()].sort((a,b)=>a-b);
+  if(!keys.length)return;
+  $('go').disabled=true;$('permMsg').hidden=true;
+  const BATCH=400,prog=$('prog');prog.hidden=false;prog.max=keys.length;prog.value=0;
+  $('log').textContent='Importando...';
+  try{
+    for(let i=0;i<keys.length;i+=BATCH){
+      const upd={};
+      for(const k of keys.slice(i,i+BATCH))upd[k]=all.get(k);
+      await update(ref(db,'monitor/history'),upd);
+      prog.value=Math.min(keys.length,i+BATCH);
+      $('log').textContent='Importando... '+prog.value+' de '+keys.length;
+    }
+    $('log').innerHTML='<span class="okc">Pronto: '+keys.length+' registros importados.</span> Abra o painel e escolha 24 h, 3 dias ou 7 dias.';
+  }catch(e){
+    $('log').innerHTML='<span class="err">Falhou: '+(e.message||e)+'</span>';
+    if(String(e.code||e.message).toLowerCase().includes('permission')){
+      const m=$('permMsg');m.hidden=false;
+      m.innerHTML='As regras do banco não permitem a sua conta gravar em <code>monitor/history</code>. Acrescente esta regra dentro de <code>monitor</code> (troque pelo seu UID: <code>'+(auth.currentUser?auth.currentUser.uid:'')+'</code>):<pre>"history": { ".write": "auth != null &amp;&amp; (auth.uid === \'UID_DO_ESP32\' || auth.uid === \''+(auth.currentUser?auth.currentUser.uid:'SEU_UID')+'\')" }</pre>';
+    }
+    $('go').disabled=false;
+  }
+});
+
+const cfg=loadCfg();
+if(!cfg){$('needCfg').hidden=false}
+else{
+  const app=initializeApp(cfg);auth=getAuth(app);db=getDatabase(app);
+  onAuthStateChanged(auth,user=>{
+    if(!user){$('loginBox').hidden=false;$('tool').hidden=true;return}
+    $('loginBox').hidden=true;$('tool').hidden=false;
+    $('user').textContent=user.email||user.displayName||'';$('uid').textContent=user.uid;
+  });
+  $('btnLogin').addEventListener('click',()=>{
+    $('loginErr').textContent='';
+    signInWithPopup(auth,new GoogleAuthProvider()).catch(e=>{$('loginErr').textContent=e.code+': '+e.message});
+  });
+}
+</script>
+</body>
+</html>
